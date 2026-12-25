@@ -2,12 +2,17 @@
 name = "tmeasy"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 description = "Rill's TMeasy handling tyre model with first-order tread relaxation dynamics"
 repository = "https://github.com/YoungMoolahBaby/tmeasy"
 readme = "README.md"
 keywords = ["tyre", "tire", "tmeasy", "vehicle", "physics"]
 categories = ["simulation", "mathematics", "game-development"]
+exclude = [".github/"]
+
+[package.metadata.docs.rs]
+all-features = true
 
 [features]
 default = []

@@ -25,7 +25,7 @@
 //! - **Rolling resistance ([`TyreSpec::rolling_resistance`]):** Speed-dependent
 //!   radial tyre rolling drag smoothed cleanly through standstill.
 //! - **Optional bench rig (`harness` feature):** Enable `features = ["harness"]`
-//!   for [`harness::Rig`], a zero-dependency single-wheel rolling dynamometer
+//!   for `harness::Rig`, a zero-dependency single-wheel rolling dynamometer
 //!   for validating custom [`TyreSpec`] curves across speeds, loads, and slopes.
 //!
 //! ## Quick start
@@ -202,9 +202,12 @@ impl TyreSpec {
     /// Together with mechanical caster trail, this produces self-aligning
     /// torque about the kingpin.
     pub fn pneumatic_trail(&self, load: f64, sy: f64) -> f64 {
-        // Contact patch length: chord of the tyre circle at static deflection.
-        let length = (8.0 * self.radius * load.max(0.0) / self.vertical).sqrt();
         let [n0, s0, se] = self.trail;
+        if load <= 0.0 || !load.is_finite() || self.vertical <= 0.0 || s0 <= 0.0 || se <= 0.0 {
+            return 0.0;
+        }
+        // Contact patch length: chord of the tyre circle at static deflection.
+        let length = (8.0 * self.radius.max(0.0) * load / self.vertical).sqrt();
         let (s, w) = (sy.abs(), s0 / se);
         let share = if s <= s0 {
             let x = s / s0;
@@ -226,6 +229,11 @@ impl TyreSpec {
 
     /// Rolling-resistance retarding torque about the wheel axle (N·m, opposing
     /// positive `spin_rad_s`), smoothed through standstill with `tanh`.
+    ///
+    /// - `load`: vertical normal load on the tyre (N).
+    /// - `rolling_speed`: wheel rolling speed `spin_rad_s * radius` (m/s).
+    /// - `radius`: rolling radius (m).
+    /// - `spin_rad_s`: wheel spin angular velocity (rad/s, forward positive).
     pub fn rolling_resistance(&self, load: f64, rolling_speed: f64, radius: f64, spin_rad_s: f64) -> f64 {
         -(self.rolling + self.rolling_rise * rolling_speed * rolling_speed) * load.max(0.0) * radius * spin_rad_s.tanh()
     }
@@ -244,9 +252,13 @@ impl TyreSpec {
     /// (capturing realistic tyre load sensitivity), while slip parameters
     /// (`sm`, `ss`) interpolate linearly (Chrono's `InterpQ` and `InterpL`).
     pub fn at(&self, load: f64) -> [Curve; 2] {
-        let q = (load / self.nominal).clamp(0.0, 3.5);
-        let quad = |a: f64, b: f64| q * (2.0 * a - 0.5 * b - (a - 0.5 * b) * q);
-        let line = |a: f64, b: f64| a + (b - a) * (q - 1.0);
+        let q = if self.nominal > 0.0 && load > 0.0 {
+            (load / self.nominal).clamp(0.0, 3.5)
+        } else {
+            0.0
+        };
+        let quad = |a: f64, b: f64| (q * (2.0 * a - 0.5 * b - (a - 0.5 * b) * q)).max(0.0);
+        let line = |a: f64, b: f64| (a + (b - a) * (q - 1.0)).max(0.0);
         let one = |[a, b]: [Curve; 2]| Curve {
             df0: quad(a.df0, b.df0),
             fm: quad(a.fm, b.fm),
@@ -261,6 +273,10 @@ impl TyreSpec {
     /// `[longitudinal, lateral]` under vertical `load` (N) on a surface with
     /// relative friction `grip` (`1.0` = dry asphalt), together with the peak
     /// combined force available in that slip direction (N).
+    ///
+    /// Uses Chrono's unnormalized combined-slip ellipse (`hypot(sx, sy)`), so
+    /// the combined force vector aligns with the slip vector `s` and matches
+    /// the pure longitudinal/lateral curves on either axis.
     pub fn steady(&self, load: f64, s: [f64; 2], grip: f64) -> ([f64; 2], f64) {
         let ([_, fos], fm) = self.combined(load, s, grip);
         ([fos * s[0], fos * s[1]], fm)
@@ -304,14 +320,14 @@ pub fn characteristic(s: f64, k: Curve) -> [f64; 2] {
     if s <= 0.0 {
         return [0.0, df0];
     }
-    if s > ss {
-        return [fs, fs / s];
-    }
     if s < sm {
         let p = df0 * sm / fm - 2.0;
         let sn = s / sm;
         let dn = 1.0 + (sn + p) * sn;
         return [df0 * sm * sn / dn, df0 / dn];
+    }
+    if s >= ss {
+        return [fs, fs / s];
     }
     let a = (fm / sm).powi(2) / (df0 * sm);
     let star = sm + (fm - fs) / (a * (ss - sm));
@@ -365,27 +381,33 @@ impl Tread {
     /// exponential update of `e` before evaluating the force, preventing
     /// low-speed spin oscillation down to walking pace and standstill.
     pub fn force(&mut self, spec: &TyreSpec, load: f64, ground: [f64; 2], rolling: f64, grip: f64, dt: f64) -> [f64; 2] {
-        if load <= 0.0 {
+        if load <= 0.0 || !load.is_finite() {
             self.give = [0.0; 2];
             return [0.0; 2];
         }
+        let dt = dt.max(0.0);
         let slip = [ground[0] - rolling, ground[1]];
         let under = rolling.abs() + V_NUM;
         let slip_ratio = [-slip[0] / under, -slip[1] / under];
         let ([_, fos], peak) = spec.combined(load, slip_ratio, grip);
         let slope = fos / under;
         let still = (1.0 - ground[0].hypot(ground[1]) / STANDSTILL).clamp(0.0, 1.0);
-        let damp = spec.damping + spec.damping_still * still;
+        let damp = (spec.damping + spec.damping_still * still).max(0.0);
         let stiff = spec.tread_stiffness(load);
+        let total_damp = damp + slope;
         let mut force = [0.0; 2];
-        for (i, c) in stiff.into_iter().enumerate() {
-            // Advance deflection exactly over `dt` before reading the force;
-            // reading first and stepping after causes spin ringing at ~10 km/h.
-            let settled = -slope * slip[i] / c;
-            let defl = settled + (self.give[i] - settled) * (-dt * c / (damp + slope)).exp();
-            self.give[i] = defl;
-            let rate = -(slope * slip[i] + c * defl) / (damp + slope);
-            force[i] = c * defl + damp * rate;
+        if total_damp > 0.0 {
+            for (i, c) in stiff.into_iter().enumerate() {
+                // Advance deflection exactly over `dt` before reading the force;
+                // reading first and stepping after causes spin ringing at ~10 km/h.
+                let settled = -slope * slip[i] / c;
+                let defl = settled + (self.give[i] - settled) * (-dt * c / total_damp).exp();
+                self.give[i] = defl;
+                let rate = -(slope * slip[i] + c * defl) / total_damp;
+                force[i] = c * defl + damp * rate;
+            }
+        } else {
+            self.give = [0.0; 2];
         }
         // The contact patch slides before tread tension exceeds the peak grip.
         let most = peak.max(0.0);
@@ -510,5 +532,115 @@ mod tests {
         let vintage = base.clone().times([0.8, 0.75, 1.2, 0.75, 1.1], [0.7, 0.75, 1.25, 0.75, 1.1]);
         assert!((vintage.across[0].fm / base.across[0].fm - 0.75).abs() < 1e-12);
         assert!((vintage.along[1].sm / base.along[1].sm - 1.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn combined_slip_shares_available_grip() {
+        let t = sample_tyre();
+        let load = 3_500.0;
+        let pure_lat = t.steady(load, [0.0, 0.15], 1.0).0[1];
+        let (comb, peak) = t.steady(load, [-0.15, 0.15], 1.0);
+        assert!(comb[0] < 0.0 && comb[1] > 0.0);
+        assert!(comb[1] < pure_lat, "braking while cornering must reduce lateral force");
+        assert!(comb[0].hypot(comb[1]) <= peak + 1e-9);
+    }
+
+    #[test]
+    fn surface_grip_scales_forces_and_zero_grip_is_finite() {
+        let t = sample_tyre();
+        let load = 3_500.0;
+        let dry = t.steady(load, [0.0, 0.15], 1.0).1;
+        let wet = t.steady(load, [0.0, 0.15], 0.6).1;
+        assert!((wet / dry - 0.6).abs() < 1e-12);
+
+        let mut dry_spec = t.clone();
+        dry_spec.damping = 0.0;
+        dry_spec.damping_still = 0.0;
+        let mut tread = Tread::new();
+        let _ = tread.force(&t, load, [20.0, -1.0], 20.0, 1.0, 0.002);
+        assert!(tread.give()[1].abs() > 0.0);
+        let ice = tread.force(&dry_spec, load, [20.0, -1.0], 20.0, 0.0, 0.002);
+        assert!(ice[0].abs() < 1e-15 && ice[1].abs() < 1e-15);
+        assert!(tread.give()[0].abs() < 1e-15 && tread.give()[1].abs() < 1e-15);
+    }
+
+    #[test]
+    fn unloaded_and_reset_clear_tread_without_nan() {
+        let t = sample_tyre();
+        let mut tread = Tread::new();
+        let _ = tread.force(&t, 3_500.0, [20.0, -1.0], 20.0, 1.0, 0.002);
+        assert!(tread.give()[1].abs() > 0.0);
+        tread.reset();
+        assert!(tread.give()[0].abs() < 1e-15 && tread.give()[1].abs() < 1e-15);
+
+        let _ = tread.force(&t, 3_500.0, [20.0, -1.0], 20.0, 1.0, 0.002);
+        let f = tread.force(&t, 0.0, [20.0, -1.0], 20.0, 1.0, 0.002);
+        assert!(f[0].abs() < 1e-15 && f[1].abs() < 1e-15);
+        assert!(tread.give()[0].abs() < 1e-15 && tread.give()[1].abs() < 1e-15);
+
+        let _ = tread.force(&t, 3_500.0, [20.0, -1.0], 20.0, 1.0, 0.002);
+        let f = tread.force(&t, f64::NAN, [20.0, -1.0], 20.0, 1.0, 0.002);
+        assert!(f[0].abs() < 1e-15 && f[1].abs() < 1e-15);
+        assert!(tread.give()[0].abs() < 1e-15 && tread.give()[1].abs() < 1e-15);
+    }
+
+    #[test]
+    fn locked_wheel_skid_and_reverse_behave_physically() {
+        let t = sample_tyre();
+        let load = 3_500.0;
+        let slide_x = t.at(load)[0].fs;
+
+        let mut tread = Tread::new();
+        let mut f = [0.0; 2];
+        for _ in 0..500 {
+            f = tread.force(&t, load, [30.0, 0.0], 0.0, 1.0, 0.002);
+        }
+        assert!((f[0] + slide_x).abs() < 1.0, "locked wheel should brake at -fs: got {}, want {}", f[0], -slide_x);
+
+        let mut rev = Tread::new();
+        for _ in 0..2_000 {
+            f = rev.force(&t, load, [-10.0, 0.5], -10.0, 1.0, 0.002);
+        }
+        assert!(f[1] < -500.0, "positive lateral velocity in reverse should yield negative lateral force: {}", f[1]);
+    }
+
+    #[test]
+    fn characteristic_handles_cubic_fallback_and_degenerate_ss() {
+        // Narrow post-peak region where parabolic inflection falls past `ss` (cubic fallback).
+        let cubic = Curve { df0: 80_000.0, fm: 2_000.0, sm: 0.15, fs: 1_000.0, ss: 0.25 };
+        let mid = characteristic(0.20, cubic)[0];
+        assert!(mid.is_finite() && mid > 1_000.0 && mid < 2_000.0);
+        assert!((characteristic(0.15, cubic)[0] - 2_000.0).abs() < 1e-9);
+        assert!((characteristic(0.25, cubic)[0] - 1_000.0).abs() < 1e-9);
+
+        // Degenerate `ss == sm` must not produce NaN at `s == sm`.
+        let step = Curve { df0: 40_000.0, fm: 2_000.0, sm: 0.15, fs: 1_500.0, ss: 0.15 };
+        let at_peak = characteristic(0.15, step);
+        assert!(at_peak[0].is_finite() && at_peak[1].is_finite());
+        assert!((at_peak[0] - 1_500.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn pneumatic_trail_negative_lobe_symmetry_and_guards() {
+        let t = sample_tyre();
+        let load = 3_500.0;
+        let lobe = t.pneumatic_trail(load, 0.30);
+        assert!(lobe < 0.0, "pneumatic trail should go slightly negative between s0 and se: {lobe}");
+        assert!((t.pneumatic_trail(load, -0.10) - t.pneumatic_trail(load, 0.10)).abs() < 1e-12);
+        assert!(t.pneumatic_trail(0.0, 0.05).abs() < 1e-15);
+        assert!(t.pneumatic_trail(f64::NAN, 0.05).abs() < 1e-15);
+    }
+
+    #[test]
+    fn rolling_resistance_opposes_spin_and_grows_with_speed() {
+        let t = sample_tyre();
+        let load = 3_500.0;
+        assert!(t.rolling_resistance(load, 0.0, t.radius, 0.0).abs() < 1e-15);
+        assert!(t.rolling_resistance(0.0, 30.0, t.radius, 80.0).abs() < 1e-15);
+        let slow = t.rolling_resistance(load, 5.0, t.radius, 5.0 / t.radius);
+        let fast = t.rolling_resistance(load, 60.0, t.radius, 60.0 / t.radius);
+        let rev = t.rolling_resistance(load, -5.0, t.radius, -5.0 / t.radius);
+        assert!(slow < 0.0 && fast < slow);
+        assert!((rev + slow).abs() < 1e-12);
     }
 }

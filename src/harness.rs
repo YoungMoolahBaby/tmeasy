@@ -8,7 +8,7 @@
 use crate::{GRAVITY, Tread, TyreSpec, V_NUM};
 
 /// Summary of a steady-state dyno run returned by [`Rig::hold`].
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HoldResult {
     /// Mean road force `[along, across]` in the wheel frame over the sampling window (N).
     pub force: [f64; 2],
@@ -23,7 +23,7 @@ pub struct HoldResult {
 /// A single wheel mounted on a carriage that translates along `x` (held at a
 /// constant belt speed or running free) and optionally laterally along `y`,
 /// with a spinning wheel hub of realistic rotational inertia and damping.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Rig {
     /// Tyre specification under test.
     pub spec: TyreSpec,
@@ -68,7 +68,7 @@ impl Rig {
     }
 
     /// Build a test rig with an explicit wheel mass (kg); spin inertia defaults
-    /// to a solid-ellipsoid wheel `0.5 * m * r²`.
+    /// to a solid cylinder `0.5 * m * r²`.
     pub fn with_wheel(spec: TyreSpec, carriage_mass: f64, angle_deg: f64, free_y: bool, wheel_mass: f64) -> Self {
         let radius = spec.radius;
         Self {
@@ -147,7 +147,6 @@ impl Rig {
     /// `seconds`, averaging force and slip over the final 1.0 second.
     pub fn hold(&mut self, speed: f64, drive_torque: f64, seconds: f64) -> HoldResult {
         let (c, s) = (self.yaw.cos(), self.yaw.sin());
-        let ground = [speed * c, -speed * s];
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let steps = (seconds / self.dt).round().max(1.0) as usize;
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -160,6 +159,7 @@ impl Rig {
         for i in 0..steps {
             let got = self.step(Some(speed), drive_torque, [0.0; 2]);
             if i + window >= steps {
+                let ground = [self.vel[0] * c + self.vel[1] * s, -self.vel[0] * s + self.vel[1] * c];
                 let rolling = self.spin * self.radius;
                 let under = rolling.abs() + V_NUM;
                 let here = [-(ground[0] - rolling) / under, -ground[1] / under];
@@ -307,5 +307,17 @@ mod tests {
             "shoved at 1.3× weight, it slid only {:.3} m",
             shoved[1] - later[1]
         );
+    }
+
+    #[test]
+    fn on_the_rig_free_y_tracks_into_the_steered_heading() {
+        let spec = passenger_front();
+        let v = 20.0;
+        let mut rig = Rig::new(spec, 165.0, 4.0, true);
+        rig.roll(v);
+        let res = rig.hold(v, 0.0, 3.0);
+        // With free lateral motion the carriage drifts along the wheel heading so lateral slip vanishes.
+        assert!(res.force[1].abs() < 20.0, "expected settled free-y lateral force near 0, got {:.1} N", res.force[1]);
+        assert!(res.steady[1].abs() < 20.0, "expected steady lateral force near 0, got {:.1} N", res.steady[1]);
     }
 }
